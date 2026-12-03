@@ -4,6 +4,24 @@
 #include <WiFi.h>
 #include <atomic>
 
+// Select the camera to flash: 1 = .11, 2 = .22, 3 = .33.
+#ifndef CAMERA_ID
+#define CAMERA_ID 1
+#endif
+
+#if CAMERA_ID == 1
+static const IPAddress CAMERA_IP(10, 59, 192, 11);
+#elif CAMERA_ID == 2
+static const IPAddress CAMERA_IP(10, 59, 192, 22);
+#elif CAMERA_ID == 3
+static const IPAddress CAMERA_IP(10, 59, 192, 33);
+#else
+#error "CAMERA_ID must be 1, 2, or 3"
+#endif
+
+static const IPAddress WIFI_GATEWAY(10, 59, 192, 86);
+static const IPAddress WIFI_SUBNET(255, 255, 255, 0);
+
 //
 // WARNING!!! Make sure that you have either selected ESP32 Wrover Module,
 //            or another board which has PSRAM enabled
@@ -100,7 +118,7 @@ static void logWifiFailure(wl_status_t status)
   const uint8_t reason = lastWifiDisconnectReason.load(std::memory_order_relaxed);
   if (status == WL_IDLE_STATUS || status == WL_CONNECTED)
   {
-    Serial.println("[WiFi] Joined the network but did not get an IPv4 address. Check hotspot DHCP.");
+    Serial.println("[WiFi] Joined the network but IPv4 is not ready. Check the static IP configuration.");
   }
   else if (reason != 0)
   {
@@ -139,9 +157,17 @@ static void startWifiAttempt()
     return;
   }
 
+  if (!WiFi.config(CAMERA_IP, WIFI_GATEWAY, WIFI_SUBNET))
+  {
+    Serial.printf("[WiFi] Could not configure static IP %s.\n", CAMERA_IP.toString().c_str());
+    scheduleWifiRetry();
+    return;
+  }
+
   wifiState = WifiState::Connecting;
   wifiStateSince = millis();
-  Serial.printf("[WiFi] Connecting to \"%s\" (timeout %lu seconds).\n", ssid, WIFI_CONNECT_TIMEOUT_MS / 1000);
+  Serial.printf("[WiFi] Connecting camera %d to \"%s\" with static IP %s (timeout %lu seconds).\n",
+                CAMERA_ID, ssid, CAMERA_IP.toString().c_str(), WIFI_CONNECT_TIMEOUT_MS / 1000);
   WiFi.begin(ssid, password);
 }
 
