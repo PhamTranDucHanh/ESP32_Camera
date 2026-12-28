@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <Arduino.h>
+#include <atomic>
+#include "esp_err.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "esp_camera.h"
@@ -49,50 +52,31 @@ typedef struct
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
 static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\nX-Timestamp: %d.%06d\r\n\r\n";
+static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %zu\r\nX-Timestamp: %lld.%06ld\r\n\r\n";
 
-httpd_handle_t stream_httpd = NULL;
-httpd_handle_t camera_httpd = NULL;
+static httpd_handle_t stream_httpd = nullptr;
+static httpd_handle_t camera_httpd = nullptr;
+static std::atomic<bool> streamFramesEnabled{false};
 
+#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
+static constexpr size_t FRAME_AVERAGE_SAMPLES = 20;
 typedef struct
 {
-  size_t size;  // number of values used for filtering
-  size_t index; // current value index
-  size_t count; // value count
+  size_t index;
+  size_t count;
   int sum;
-  int *values; // array to be filled with values
+  int values[FRAME_AVERAGE_SAMPLES];
 } ra_filter_t;
 
 static ra_filter_t ra_filter;
 
-static ra_filter_t *ra_filter_init(ra_filter_t *filter, size_t sample_size)
-{
-  memset(filter, 0, sizeof(ra_filter_t));
-
-  filter->values = (int *)malloc(sample_size * sizeof(int));
-  if (!filter->values)
-  {
-    return NULL;
-  }
-  memset(filter->values, 0, sample_size * sizeof(int));
-
-  filter->size = sample_size;
-  return filter;
-}
-
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
 static int ra_filter_run(ra_filter_t *filter, int value)
 {
-  if (!filter->values)
-  {
-    return value;
-  }
   filter->sum -= filter->values[filter->index];
   filter->values[filter->index] = value;
   filter->sum += filter->values[filter->index];
-  filter->index++;
-  filter->index = filter->index % filter->size;
-  if (filter->count < filter->size)
+  filter->index = (filter->index + 1) % FRAME_AVERAGE_SAMPLES;
+  if (filter->count < FRAME_AVERAGE_SAMPLES)
   {
     filter->count++;
   }
@@ -137,7 +121,8 @@ static esp_err_t bmp_handler(httpd_req_t *req)
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
   char ts[32];
-  snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
+  snprintf(ts, sizeof(ts), "%lld.%06ld", static_cast<long long>(fb->timestamp.tv_sec),
+           static_cast<long>(fb->timestamp.tv_usec));
   httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
 
   uint8_t *buf = NULL;
@@ -193,7 +178,7 @@ static esp_err_t capture_handler(httpd_req_t *req)
 
   if (!fb)
   {
-    log_e("Camera capture failed");
+    Serial.println("[CAMERA] Could not capture a frame for /capture.");
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
@@ -203,7 +188,8 @@ static esp_err_t capture_handler(httpd_req_t *req)
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
   char ts[32];
-  snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
+  snprintf(ts, sizeof(ts), "%lld.%06ld", static_cast<long long>(fb->timestamp.tv_sec),
+           static_cast<long>(fb->timestamp.tv_usec));
   httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
 
 #if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
@@ -240,7 +226,8 @@ static esp_err_t stream_handler(httpd_req_t *req)
   esp_err_t res = ESP_OK;
   size_t _jpg_buf_len = 0;
   uint8_t *_jpg_buf = NULL;
-  char *part_buf[128];
+  char part_buf[128];
+  bool responseStarted = false;
 
   static int64_t last_frame = 0;
   if (!last_frame)
@@ -262,12 +249,12 @@ static esp_err_t stream_handler(httpd_req_t *req)
   enable_led(true);
 #endif
 
-  while (true)
+  while (streamFramesEnabled.load(std::memory_order_relaxed))
   {
     fb = esp_camera_fb_get();
     if (!fb)
     {
-      log_e("Camera capture failed");
+      Serial.println("[CAMERA] Could not capture a frame for /stream.");
       res = ESP_FAIL;
     }
     else
@@ -293,12 +280,20 @@ static esp_err_t stream_handler(httpd_req_t *req)
     }
     if (res == ESP_OK)
     {
+      responseStarted = true;
       res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
+    }
+    else if (!responseStarted)
+    {
+      httpd_resp_send_500(req);
     }
     if (res == ESP_OK)
     {
-      size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
-      res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
+      const int hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, _jpg_buf_len,
+                                static_cast<long long>(_timestamp.tv_sec), static_cast<long>(_timestamp.tv_usec));
+      res = (hlen > 0 && static_cast<size_t>(hlen) < sizeof(part_buf))
+                ? httpd_resp_send_chunk(req, part_buf, hlen)
+                : ESP_FAIL;
     }
     if (res == ESP_OK)
     {
@@ -808,179 +803,96 @@ static esp_err_t index_handler(httpd_req_t *req)
   }
 }
 
-void startCameraServer()
+static bool stopHttpServer(httpd_handle_t &server, const char *name)
 {
+  if (!server)
+  {
+    return true;
+  }
+
+  const esp_err_t err = httpd_stop(server);
+  if (err != ESP_OK)
+  {
+    Serial.printf("[WEB] Could not stop %s server: %s.\n", name, esp_err_to_name(err));
+    return false;
+  }
+
+  server = nullptr;
+  return true;
+}
+
+bool stopCameraServer()
+{
+  // The stream handler must return before httpd_stop() can close its connections.
+  streamFramesEnabled.store(false, std::memory_order_relaxed);
+  const bool streamStopped = stopHttpServer(stream_httpd, "stream");
+  const bool cameraStopped = stopHttpServer(camera_httpd, "camera");
+  return streamStopped && cameraStopped;
+}
+
+static bool startHttpServer(httpd_handle_t &server, const httpd_config_t &config,
+                            const httpd_uri_t *routes, size_t routeCount)
+{
+  esp_err_t err = httpd_start(&server, &config);
+  if (err != ESP_OK)
+  {
+    Serial.printf("[WEB] Could not start server on port %u: %s.\n", config.server_port, esp_err_to_name(err));
+    return false;
+  }
+
+  for (size_t i = 0; i < routeCount; ++i)
+  {
+    err = httpd_register_uri_handler(server, &routes[i]);
+    if (err != ESP_OK)
+    {
+      Serial.printf("[WEB] Could not register %s on port %u: %s.\n", routes[i].uri, config.server_port, esp_err_to_name(err));
+      return false;
+    }
+  }
+  return true;
+}
+
+bool startCameraServer()
+{
+  // Drop stale sockets when the station reconnects or gets a new IP address.
+  if (!stopCameraServer())
+  {
+    return false;
+  }
+
+  static const httpd_uri_t cameraRoutes[] = {
+      {"/", HTTP_GET, index_handler, nullptr},
+      {"/control", HTTP_GET, cmd_handler, nullptr},
+      {"/status", HTTP_GET, status_handler, nullptr},
+      {"/capture", HTTP_GET, capture_handler, nullptr},
+      {"/bmp", HTTP_GET, bmp_handler, nullptr},
+      {"/xclk", HTTP_GET, xclk_handler, nullptr},
+      {"/reg", HTTP_GET, reg_handler, nullptr},
+      {"/greg", HTTP_GET, greg_handler, nullptr},
+      {"/pll", HTTP_GET, pll_handler, nullptr},
+      {"/resolution", HTTP_GET, win_handler, nullptr},
+  };
+  static const httpd_uri_t streamRoutes[] = {
+      {"/stream", HTTP_GET, stream_handler, nullptr},
+  };
+
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_uri_handlers = 16;
-
-  httpd_uri_t index_uri = {
-      .uri = "/",
-      .method = HTTP_GET,
-      .handler = index_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t status_uri = {
-      .uri = "/status",
-      .method = HTTP_GET,
-      .handler = status_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t cmd_uri = {
-      .uri = "/control",
-      .method = HTTP_GET,
-      .handler = cmd_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t capture_uri = {
-      .uri = "/capture",
-      .method = HTTP_GET,
-      .handler = capture_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t stream_uri = {
-      .uri = "/stream",
-      .method = HTTP_GET,
-      .handler = stream_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t bmp_uri = {
-      .uri = "/bmp",
-      .method = HTTP_GET,
-      .handler = bmp_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t xclk_uri = {
-      .uri = "/xclk",
-      .method = HTTP_GET,
-      .handler = xclk_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t reg_uri = {
-      .uri = "/reg",
-      .method = HTTP_GET,
-      .handler = reg_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t greg_uri = {
-      .uri = "/greg",
-      .method = HTTP_GET,
-      .handler = greg_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t pll_uri = {
-      .uri = "/pll",
-      .method = HTTP_GET,
-      .handler = pll_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  httpd_uri_t win_uri = {
-      .uri = "/resolution",
-      .method = HTTP_GET,
-      .handler = win_handler,
-      .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-      ,
-      .is_websocket = true,
-      .handle_ws_control_frames = false,
-      .supported_subprotocol = NULL
-#endif
-  };
-
-  ra_filter_init(&ra_filter, 20);
-
-  log_i("Starting web server on port: '%d'", config.server_port);
-  if (httpd_start(&camera_httpd, &config) == ESP_OK)
+  if (!startHttpServer(camera_httpd, config, cameraRoutes, sizeof(cameraRoutes) / sizeof(cameraRoutes[0])))
   {
-    httpd_register_uri_handler(camera_httpd, &index_uri);
-    httpd_register_uri_handler(camera_httpd, &cmd_uri);
-    httpd_register_uri_handler(camera_httpd, &status_uri);
-    httpd_register_uri_handler(camera_httpd, &capture_uri);
-    httpd_register_uri_handler(camera_httpd, &bmp_uri);
-
-    httpd_register_uri_handler(camera_httpd, &xclk_uri);
-    httpd_register_uri_handler(camera_httpd, &reg_uri);
-    httpd_register_uri_handler(camera_httpd, &greg_uri);
-    httpd_register_uri_handler(camera_httpd, &pll_uri);
-    httpd_register_uri_handler(camera_httpd, &win_uri);
+    stopCameraServer();
+    return false;
   }
 
-  config.server_port += 1;
-  config.ctrl_port += 1;
-  log_i("Starting stream server on port: '%d'", config.server_port);
-  if (httpd_start(&stream_httpd, &config) == ESP_OK)
+  ++config.server_port;
+  ++config.ctrl_port;
+  streamFramesEnabled.store(true, std::memory_order_relaxed);
+  if (!startHttpServer(stream_httpd, config, streamRoutes, sizeof(streamRoutes) / sizeof(streamRoutes[0])))
   {
-    httpd_register_uri_handler(stream_httpd, &stream_uri);
+    stopCameraServer();
+    return false;
   }
+  return true;
 }
 
 void setupLedFlash()
